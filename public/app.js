@@ -1,0 +1,208 @@
+import { prepare, plan, nearest, dist, DIFF_LABEL } from './router.js';
+import { matchStatus, norm } from './match.js';
+const $ = (s) => document.getElementById(s), L = window.L;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const COL = { novice: '#16834a', easy: '#1b66cc', intermediate: '#d22f38', advanced: '#17191d' };
+const TYPE = { gondola: '厢式缆车', cable_car: '大型缆车', mixed_lift: '混合缆车', chair_lift: '椅式缆车', funicular: '缆索铁路', magic_carpet: '魔毯', rope_tow: '拖绳' };
+const POI = { place: '村镇', hut: '山间小屋', food: '餐厅' };
+const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); } catch { return null; } };
+
+const g = prepare(await (await fetch('data/resort.json')).json());
+const title = (w) => w.name || (w.ref ? `${w.kind === 'lift' ? '缆车' : '雪道'} ${w.ref}` : w.kind === 'lift' ? '未命名缆车' : w.kind === 'piste' ? `未命名${DIFF_LABEL[w.diff]}` : '步行连接');
+const S = { from: null, to: null, live: {}, hours: {}, manual: {}, routes: [], sel: 0, pick: null, feed: null };
+// 手动标记只在当天有效
+const today = new Date().toLocaleDateString('sv'), saved = store('manual'); if (saved?.day === today) S.manual = saved.v;
+const statusOf = (id) => S.manual[id] ?? S.live[id];
+
+// ---------- 地图 ----------
+const [s0, w0, n0, e0] = g.bbox, bounds = L.latLngBounds([s0, w0], [n0, e0]);
+const map = L.map('map', { minZoom: 11, maxZoom: 18, maxBounds: bounds.pad(0.4), zoomControl: false, preferCanvas: true });
+L.control.zoom({ position: 'topright' }).addTo(map); L.control.scale({ imperial: false }).addTo(map);
+map.fitBounds(L.latLngBounds(g.nodes.map((n) => [n[0], n[1]])));
+const relief = L.imageOverlay('data/hillshade.png', bounds, { attribution: '雪道 © OpenStreetMap 贡献者，高程 SRTM' }).addTo(map);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, className: 'tiles-soft', attribution: '© OpenStreetMap 贡献者' });
+L.control.layers({ '地形（可离线）': relief, 街道地图: osm }).addTo(map);
+const lines = {}, geo = {};
+for (const w of g.ways) if (w.kind === 'lift') geo[w.id] = [w.line];
+for (const [a, b, wi] of g.edges) {
+  const w = g.ways[wi]; if (w.kind !== 'piste') continue;
+  const parts = (geo[w.id] ??= []), last = parts.at(-1), A = g.nodes[a].slice(0, 2), B = g.nodes[b].slice(0, 2);
+  if (last && last.at(-1)[0] === A[0] && last.at(-1)[1] === A[1]) last.push(B); else parts.push([A, B]);
+}
+const base = L.layerGroup().addTo(map);
+for (const w of g.ways) {
+  if (!geo[w.id]) continue;
+  lines[w.id] = L.polyline(geo[w.id], {}).addTo(base).bindPopup(() => {
+    const st = { open: '开放', closed: '关闭' }[statusOf(w.id)] ?? '开放状态未知', h = S.hours[w.id];
+    return `<b>${esc(title(w))}</b><br>${w.kind === 'lift' ? TYPE[w.type] ?? '拖牵' : DIFF_LABEL[w.diff]}，${km(w.len)}<br>${st}${w.kind === 'lift' ? hrs(h) : ''}`;
+  });
+}
+function paint() {
+  for (const w of g.ways) {
+    const l = lines[w.id]; if (!l) continue;
+    const shut = statusOf(w.id) === 'closed', dim = S.routes.length ? 0.45 : 0.95;
+    l.setStyle(w.kind === 'lift' ? { color: shut ? '#8c98a3' : '#2c3c4c', weight: 2, dashArray: shut ? '2 7' : '9 4', opacity: dim }
+      : { color: shut ? '#8c98a3' : COL[w.diff], weight: 3, dashArray: shut ? '3 6' : null, opacity: shut ? 0.6 : dim });
+  }
+}
+const places = L.layerGroup().addTo(map);
+const MAJOR = /^(Plagne |Belle Plagne|Aime 2000|Champagny|Montchavin|Les Coches)/;
+function labels() {
+  places.clearLayers(); const z = map.getZoom(), boxes = []; if (z < 12) return;
+  // 主要村镇优先，重叠的地名不显示
+  for (const p of [...g.pois].sort((a, b) => MAJOR.test(b.name) - MAJOR.test(a.name))) {
+    if (!MAJOR.test(p.name) && z < (p.kind === 'place' ? 14 : 16)) continue;
+    const q = map.project([p.lat, p.lon], z), w = p.name.length * 7 + 8;
+    if (boxes.some((b) => q.x < b.x + b.w && b.x < q.x + w && Math.abs(q.y - b.y) < 17)) continue;
+    boxes.push({ x: q.x, y: q.y, w });
+    L.marker([p.lat, p.lon], { interactive: false, icon: L.divIcon({ className: 'place', html: esc(p.name), iconSize: null }) }).addTo(places);
+  }
+}
+map.on('zoomend', labels); labels();
+const routeLayer = L.layerGroup().addTo(map), pins = L.layerGroup().addTo(map);
+
+// ---------- 搜索 ----------
+const byName = new Map();
+g.ways.forEach((w, i) => { if (!w.name || w.kind === 'link') return; const k = w.kind + w.name + (w.diff ?? ''); if (!byName.has(k)) byName.set(k, { w, ids: [] }); byName.get(k).ids.push(i); });
+const wayNodes = new Map(); for (const [a, b, w] of g.edges) { if (!wayNodes.has(w)) wayNodes.set(w, [new Set(), new Set()]); const x = wayNodes.get(w); x[0].add(a); x[1].add(b); }
+const top = (ns) => ns.reduce((m, n) => (g.nodes[n][2] > g.nodes[m][2] ? n : m)), low = (ns) => ns.reduce((m, n) => (g.nodes[n][2] < g.nodes[m][2] ? n : m));
+const items = [];
+for (const p of g.pois) items.push({ label: p.name, sub: `${POI[p.kind]}，${p.ele} 米`, node: p.node, at: [p.lat, p.lon], rank: p.kind === 'place' ? 0 : 3 });
+for (const { w, ids } of byName.values()) {
+  const all = [...new Set(ids.flatMap((i) => [...wayNodes.get(i)[0], ...wayNodes.get(i)[1]]))];
+  if (w.kind === 'lift') {
+    items.push({ label: `${w.name} 下站`, sub: TYPE[w.type] ?? '拖牵', node: low(all), rank: 1 }, { label: `${w.name} 上站`, sub: TYPE[w.type] ?? '拖牵', node: top(all), rank: 1 });
+  } else items.push({ label: `${w.name} 起点`, sub: DIFF_LABEL[w.diff], node: top(all), diff: w.diff, rank: 2 });
+}
+items.forEach((i) => { i.key = norm(i.label); });
+function search(q) { const k = norm(q); return items.filter((i) => !k || i.key.includes(k)).sort((a, b) => (b.key.startsWith(k) - a.key.startsWith(k)) || a.rank - b.rank || a.label.localeCompare(b.label, 'fr')).slice(0, 30); }
+for (const f of ['from', 'to']) {
+  const inp = $(f), ul = $(f + '-list'); let hits = [], act = -1;
+  const close = () => { ul.hidden = true; inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); };
+  const show = () => {
+    hits = search(inp.value); act = -1;
+    ul.innerHTML = hits.length ? hits.map((h, i) => `<li role="option" id="${f}-o${i}" data-i="${i}" aria-selected="false">${h.diff ? `<span class="dot ${h.diff}"></span>` : ''}<span>${esc(h.label)}</span><small>${esc(h.sub)}</small></li>`).join('') : '<li>没有匹配的地点</li>';
+    ul.hidden = false; inp.setAttribute('aria-expanded', 'true');
+  };
+  const choose = (i) => { if (!hits[i]) return; const h = hits[i]; setPoint(f, { label: h.label, node: h.node, at: h.at }); close(); };
+  inp.addEventListener('focus', () => { inp.select(); show(); }); inp.addEventListener('input', () => { S[f] = null; clearRoutes(); show(); });
+  inp.addEventListener('blur', () => setTimeout(() => { close(); if (!S[f] && inp.value && hits.length === 1) choose(0); }, 150));
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') return close();
+    if (e.key === 'Enter') { e.preventDefault(); return choose(Math.max(0, act)); }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return; e.preventDefault();
+    act = Math.max(0, Math.min(hits.length - 1, act + (e.key === 'ArrowDown' ? 1 : -1)));
+    ul.querySelectorAll('li').forEach((li, i) => { li.setAttribute('aria-selected', i === act); if (i === act) { li.scrollIntoView({ block: 'nearest' }); inp.setAttribute('aria-activedescendant', li.id); } });
+  });
+  ul.addEventListener('pointerdown', (e) => { e.preventDefault(); const li = e.target.closest('li[data-i]'); if (li) { choose(+li.dataset.i); inp.blur(); } });
+}
+function setPoint(f, p, go = true) { S[f] = p; $(f).value = p?.label ?? ''; drawPins(); if (go) route(); }
+function drawPins() { pins.clearLayers(); for (const [f, t] of [['from', '起'], ['to', '终']]) if (S[f]) { const p = S[f].at ?? g.nodes[S[f].node]; L.marker([p[0], p[1]], { icon: L.divIcon({ className: 'pin ' + f, html: t, iconAnchor: [4, 28] }), title: S[f].label }).addTo(pins); } }
+function describe(node) { const i = g.edges.find((e) => (e[0] === node || e[1] === node) && g.ways[e[2]].name); return i ? g.ways[i[2]].name : '所选位置'; }
+function fromCoord(f, at, prefix, limit) {
+  const { node, dist: d } = nearest(g, at);
+  if (d > limit) { say(`这个位置离最近的雪道有 ${km(d)}，不在雪场范围内。请搜索地点或在地图上选点。`, true); return false; }
+  setPoint(f, { label: `${prefix}（${describe(node)} 附近）`, node, at }); return true;
+}
+$('gps').onclick = () => {
+  if (!navigator.geolocation || !window.isSecureContext) return say('浏览器只在 HTTPS 或 localhost 页面上允许定位。请搜索地点或在地图上选点。', true);
+  say('正在定位…');
+  navigator.geolocation.getCurrentPosition(({ coords: c }) => { if (fromCoord('from', [c.latitude, c.longitude], '我的位置', 500)) { map.setView([c.latitude, c.longitude], Math.max(map.getZoom(), 14), { animate: false }); if (c.accuracy > 100) say(`定位误差约 ${Math.round(c.accuracy)} 米，请核对起点。`, true); if (S.to) route(c.accuracy > 100); } },
+    (e) => say(e.code === 1 ? '定位权限被拒绝。请在浏览器设置中允许定位，或手动选择起点。' : '暂时无法定位。请到开阔处重试，或手动选择起点。', true), { enableHighAccuracy: true, timeout: 15000, maximumAge: 15000 });
+};
+$('swap').onclick = () => { const a = S.from, b = S.to; setPoint('from', b, false); setPoint('to', a, false); route(); };
+function setPick(f) { S.pick = f; document.body.classList.toggle('picking', !!f); document.querySelectorAll('.pick').forEach((b) => b.classList.toggle('on', b.dataset.for === f)); }
+document.querySelectorAll('.pick').forEach((b) => { b.onclick = () => { setPick(S.pick === b.dataset.for ? null : b.dataset.for); if (S.pick) say(`在地图上点击${S.pick === 'from' ? '起点' : '目的地'}。`); }; });
+const onPick = (e) => { if (!S.pick) return; L.DomEvent.stop(e); map.closePopup(); const f = S.pick; setPick(null); fromCoord(f, [e.latlng.lat, e.latlng.lng], '地图选点', 500); };
+map.on('click', onPick); Object.values(lines).forEach((l) => l.on('click', (e) => { if (S.pick) { l.closePopup(); onPick(e); } }));
+
+// ---------- 路线 ----------
+const km = (m) => (m < 950 ? `${Math.round(m / 10) * 10} 米` : `${(m / 1000).toFixed(1)} 公里`), min = (s) => (s < 60 ? '<1 分钟' : s < 3570 ? `${Math.round(s / 60)} 分钟` : `${Math.floor(Math.round(s / 60) / 60)} 小时 ${Math.round(s / 60) % 60} 分`), pct = (x) => `${Math.round(x * 100)}%`;
+const say = (t, warn) => { $('msg').textContent = t; $('msg').classList.toggle('warn', !!warn); };
+function clearRoutes() { S.routes = []; $('routes').innerHTML = ''; routeLayer.clearLayers(); paint(); }
+function route(keepMsg) {
+  clearRoutes(); if (!S.from || !S.to) { if (!keepMsg) say(S.from ? '再选择目的地。' : '选择起点和目的地后会自动规划路线。'); return; }
+  const st = {}, ahead = $('ahead').checked; if (!ahead) for (const w of g.ways) { const v = statusOf(w.id); if (v) st[w.id] = v; }
+  const r = plan(g, S.from.node, S.to.node, { level: $('level').value, wait: +$('wait').value, maxDiff: +$('maxDiff').value, missed: ahead ? null : missed }, st);
+  if (!r.routes.length) {
+    say(r.reason === 'same' ? '起点和目的地在同一位置。' : r.reason === 'closed' ? `目前没有可走的路线，因为这些已关闭：${[...new Set(r.blockers.map(title))].join('、')}。` : r.reason === 'late' ? '按当前时间出发，途中的缆车已过末班，无法到达。要规划其他时间，请勾选“提前规划”。' : r.reason === 'difficulty' ? `只用${$('maxDiff').selectedOptions[0].text}及以下的雪道到不了。可以调高“最难可滑”。` : '雪道和缆车网络中没有连接这两点的路线。', true); return;
+  }
+  if (!keepMsg) say(ahead ? '提前规划：假定所有雪道和缆车都开放。' : S.feed?.items?.length ? '' : '没有实时开放状态，路线按全部开放计算。出发前请核对现场信息。', true);
+  S.routes = r.routes; S.sel = 0; renderRoutes(true);
+}
+function profile(r) {
+  const pts = r.legs.flatMap((l) => l.pts), hi = Math.max(...pts.map((p) => p[2])), lo = Math.min(...pts.map((p) => p[2])), tot = r.legs.reduce((s, l) => s + l.len, 0) || 1; let x = 0;
+  const X = (d) => (d / tot * 340 + 34).toFixed(1), Y = (z) => (66 - (z - lo) / (hi - lo || 1) * 56).toFixed(1);
+  return `<svg class="prof" viewBox="0 0 376 76" preserveAspectRatio="none" role="img" aria-label="海拔剖面，${Math.round(lo)} 至 ${Math.round(hi)} 米"><text x="0" y="14" font-size="11" fill="#53677a">${Math.round(hi)}</text><text x="0" y="70" font-size="11" fill="#53677a">${Math.round(lo)}</text>` +
+    r.legs.map((l) => { let px = x; const d = l.pts.map((p, i) => { if (i) px += dist(l.pts[i - 1], p); return `${X(Math.min(px, x + l.len))},${Y(p[2])}`; }).join(' '); x += l.len; return `<polyline points="${d}" fill="none" vector-effect="non-scaling-stroke" stroke-width="3" stroke-linejoin="round" stroke="${l.kind === 'piste' ? COL[l.diff] : l.kind === 'lift' ? '#6b7d8e' : '#a9b9c6'}" ${l.kind === 'lift' ? 'stroke-dasharray="5 4"' : ''}/>`; }).join('') + '</svg>';
+}
+const clock = (s) => new Date(Date.now() + s * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' });
+const missed = (w, t) => { const h = S.hours[w.id]; return !!h && clock(t) > h.at(-1)[1]; };
+const hrs = (h) => (h ? `，${esc(h.map((x) => x.join('–')).join('、'))}` : '');
+function warnLeg(l) {
+  const out = []; if (l.kind === 'link' || $('ahead').checked) return '';
+  if (S.feed?.items?.length && l.wayIds.some((i) => !statusOf(g.ways[i].id))) out.push('开放状态未知');
+  const h = l.kind === 'lift' && S.hours[g.ways[l.wayIds[0]].id], at = clock(l.startsAt);
+  if (h && !h.some(([o, c]) => at >= o && at <= c)) { const nx = h.find(([o]) => o > at); if (nx) out.push(`预计 ${at} 到达，${nx[0]} 才开始运行`); }
+  else if (h) { const end = h.find(([o, c]) => at >= o && at <= c)[1]; if (clock(l.startsAt + l.wait + 900) > end) out.push(`末班 ${end}，时间很紧`); }
+  return out.length ? `<div class="w">${esc(out.join('；'))}</div>` : '';
+}
+function renderRoutes(fit) {
+  $('routes').innerHTML = S.routes.map((r, i) => {
+    const sel = i === S.sel, mix = Object.entries(r.byDiff);
+    return `<article class="route${sel ? ' sel' : ''}"><button class="rh" data-i="${i}" aria-expanded="${sel}"><span class="rt"><b>${min(r.seconds)}</b><span class="lab">${r.labels.join('、')}</span><span class="eta">${clock(r.seconds)} 到达</span></span>
+    <div class="facts">滑行 ${km(r.pisteLen)}，下降 ${Math.round(r.down)} 米，缆车 ${r.lifts} 趟${r.walkLen > 30 ? `，步行 ${km(r.walkLen)}` : ''}，最陡 ${pct(r.max)}<br>${mix.map(([d, m]) => `${DIFF_LABEL[d]} ${km(m)}`).join('，')}</div>
+    <div class="bar">${r.legs.map((l) => `<i class="${l.kind === 'piste' ? l.diff : ''}" style="flex:${l.seconds}${l.kind === 'piste' ? '' : `;background:${l.kind === 'lift' ? '#6b7d8e' : '#cbd6df'}`}"></i>`).join('')}</div></button>
+    ${sel ? profile(r) + `<ol class="legs">${r.legs.map((l, j) => `<li data-leg="${j}"><span class="dot ${l.kind === 'piste' ? l.diff : l.kind}"></span><div><div class="n">${esc(title(l))}</div><div class="d">${l.kind === 'piste' ? `${DIFF_LABEL[l.diff]}，${km(l.len)}，平均坡度 ${pct(l.avg)}，最陡 ${pct(l.max)}，下降 ${Math.round(l.drop)} 米` : l.kind === 'lift' ? `${TYPE[l.type] ?? '拖牵'}，${km(l.len)}，${l.drop <= 0 ? '上升' : '下降'} ${Math.abs(Math.round(l.drop))} 米，含排队 ${min(l.wait)}` : km(l.len)}</div>${warnLeg(l)}</div><time>${min(l.seconds)}</time></li>`).join('')}</ol>` : ''}</article>`;
+  }).join('');
+  routeLayer.clearLayers(); const r = S.routes[S.sel], ll = (l) => l.pts.map((p) => [p[0], p[1]]);
+  for (const l of r.legs) L.polyline(ll(l), { color: '#ffc400', weight: 12, opacity: 0.95, interactive: false }).addTo(routeLayer);
+  for (const l of r.legs) L.polyline(ll(l), { color: l.kind === 'piste' ? COL[l.diff] : '#2c3c4c', weight: 5, dashArray: l.kind === 'piste' ? null : l.kind === 'lift' ? '10 6' : '1 8', interactive: false }).addTo(routeLayer);
+  paint(); if (fit) map.fitBounds(L.latLngBounds(r.legs.flatMap(ll)).pad(0.12), { animate: false });
+}
+$('routes').onclick = (e) => {
+  const h = e.target.closest('.rh'), l = e.target.closest('[data-leg]');
+  if (h) { S.sel = +h.dataset.i; renderRoutes(true); document.querySelector(`.rh[data-i="${S.sel}"]`)?.focus({ preventScroll: true }); }
+  else if (l) map.fitBounds(L.latLngBounds(S.routes[S.sel].legs[+l.dataset.leg].pts.map((p) => [p[0], p[1]])).pad(0.3), { maxZoom: 16 });
+};
+const prefs = store('prefs'); for (const k of ['level', 'maxDiff', 'wait']) { if (prefs?.[k]) $(k).value = prefs[k]; $(k).onchange = () => { store('prefs', { level: $('level').value, maxDiff: $('maxDiff').value, wait: $('wait').value }); route(); }; }
+$('ahead').onchange = () => route();
+$('form').onsubmit = (e) => e.preventDefault();
+
+// ---------- 状态 ----------
+// 有 Node 服务时用 api/status；GitHub Pages 上改读定时任务生成的 status.json
+let feedUrl = location.hostname.endsWith('.github.io') ? 'status.json' : 'api/status';
+async function loadFeed() {
+  let r = await fetch(`${feedUrl}?t=${Math.floor(Date.now() / 60000)}`, { cache: 'no-store' });
+  if (r.status === 404 && feedUrl === 'api/status') { feedUrl = 'status.json'; r = await fetch(`${feedUrl}?t=${Math.floor(Date.now() / 60000)}`, { cache: 'no-store' }); }
+  if (!r.ok) throw new Error(r.status);
+  const f = await r.json(), age = Date.now() - Date.parse(f.fetchedAt);
+  // 静态部署的状态会有延迟：超过 15 分钟提示，超过 90 分钟弃用
+  if (feedUrl === 'status.json') { if (!(age < 90 * 6e4)) return { error: 'old', items: [] }; f.stale = age > 15 * 6e4; }
+  return f;
+}
+async function refresh() {
+  let feed; try { feed = await loadFeed(); } catch { feed = { error: 'offline', items: [] }; }
+  // 断网时沿用上次数据，但超过 30 分钟就不再当作实时状态使用
+  if (!feed.items?.length && S.feed?.items?.length && Date.now() - Date.parse(S.feed.fetchedAt) < 18e5) feed = { ...S.feed, stale: true };
+  const before = JSON.stringify(S.live); S.feed = feed;
+  const m = matchStatus(g.ways, feed.items ?? []); S.live = m.status; S.hours = m.hours;
+  const lv = $('live'), ok = feed.items?.length > 0; lv.className = 'live ' + (ok && !feed.stale ? 'ok' : 'bad');
+  if (ok) { const n = (k) => { const x = feed.items.filter((i) => i.kind === k); return `${x.filter((i) => i.status === 'open').length}/${x.length}`; }; lv.textContent = `缆车开放 ${n('lift')}，雪道开放 ${n('piste')}（${new Date(feed.fetchedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' })}${feed.stale ? '，可能已过时' : ' 更新'}）`; } else lv.textContent = '暂无实时开放状态，点此重试';
+  paint(); renderList(); if (JSON.stringify(S.live) !== before && S.from && S.to) route();
+}
+$('live').onclick = refresh; setInterval(() => { if (!document.hidden) refresh(); }, 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+function renderList() {
+  const q = norm($('q').value), kind = $('kind').value, st = $('st').value;
+  const rows = [...byName.values()].filter(({ w, ids }) => w.kind === kind && (!q || norm(w.name).includes(q)) && (!st || (statusOf(g.ways[ids[0]].id) ?? 'unknown') === st)).sort((a, b) => a.w.name.localeCompare(b.w.name, 'fr'));
+  $('listinfo').textContent = `${rows.length} 条。可手动更改状态，仅在本机当天有效，并立即用于规划。`;
+  $('list').innerHTML = rows.map(({ w, ids }) => { const id = g.ways[ids[0]].id, live = { open: '开放', closed: '关闭' }[S.live[id]] ?? '未知', len = ids.reduce((s, i) => s + g.ways[i].len, 0), h = S.hours[id], v = S.manual[id] ?? '';
+    return `<li><span class="dot ${w.kind === 'piste' ? w.diff : 'lift'}"></span><button class="t" data-id="${esc(id)}">${esc(w.name)}<small>${w.kind === 'lift' ? TYPE[w.type] ?? '拖牵' : DIFF_LABEL[w.diff]}，${km(len)}${w.kind === 'lift' ? hrs(h) : ''}</small></button><select data-ids="${ids.join()}" class="${statusOf(id) ?? ''}" aria-label="${esc(w.name)} 状态"><option value="">官方：${live}</option><option value="open"${v === 'open' ? ' selected' : ''}>手动：开放</option><option value="closed"${v === 'closed' ? ' selected' : ''}>手动：关闭</option></select></li>`; }).join('');
+}
+$('list').onchange = (e) => { for (const i of e.target.dataset.ids.split(',')) { const id = g.ways[i].id; if (e.target.value) S.manual[id] = e.target.value; else delete S.manual[id]; } store('manual', { day: today, v: S.manual }); paint(); renderList(); route(); };
+$('list').onclick = (e) => { const b = e.target.closest('.t'); if (b) { const l = lines[b.dataset.id]; map.fitBounds(l.getBounds().pad(0.4), { maxZoom: 15 }); l.openPopup(); } };
+for (const k of ['q', 'kind', 'st']) $(k).oninput = renderList;
+for (const t of ['nav', 'list']) $('tab-' + t).onclick = () => { for (const x of ['nav', 'list']) { $('view-' + x).hidden = x !== t; $('tab-' + x).setAttribute('aria-selected', x === t); } };
+$('gen').textContent = ` 地图数据日期 ${g.generated.slice(0, 10)}。`;
+route(); paint(); renderList(); refresh();
+if ('serviceWorker' in navigator && window.isSecureContext) navigator.serviceWorker.register('sw.js');
