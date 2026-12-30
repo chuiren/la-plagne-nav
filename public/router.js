@@ -8,7 +8,7 @@ const SPEED = {
   intermediate: [18, 18, 14, 8],
   expert: [26, 28, 25, 16],
 };
-const LIFT_MS = { gondola: 5.5, cable_car: 8, mixed_lift: 5, chair_lift: 2.5, funicular: 8, magic_carpet: 0.7, 'rope_tow': 1.5 };
+const LIFT_MS = { gondola: 5.5, cable_car: 8, mixed_lift: 5, chair_lift: 2.5, funicular: 8, skibus: 7, train: 11, magic_carpet: 0.7, 'rope_tow': 1.5 };
 const R = 6371008.8, rad = Math.PI / 180;
 
 export function dist(a, b) {
@@ -22,6 +22,9 @@ export function liftSeconds(way, len) {
   const v = way.type === 'chair_lift' && way.detachable ? 5 : LIFT_MS[way.type] ?? 3;
   return len / v;
 }
+
+// 巴士和火车按班次运行，至少按 15 分钟候车估算
+export const waitSeconds = (way, opt) => 60 * (way.type === 'skibus' || way.type === 'train' ? Math.max(15, opt.wait) : opt.wait);
 
 export function edgeSeconds(way, len, drop, opt, grade = len ? drop / len : 0) {
   if (way.kind === 'lift') return liftSeconds(way, len);
@@ -47,18 +50,22 @@ function grades(data) {
   }
   return res;
 }
-// 主网络 = 从某点出发能到、也能回来的节点。落点吸附优先选它，避免停在死胡同里
+// 主网络 = 能去也能回的成片区域（强连通分量，至少 60 个节点；互不相连的雪区各成一片）。落点吸附优先选它，避免停在死胡同里
 function mainNet(edges, ways, n) {
   const f = Array.from({ length: n }, () => []), r = Array.from({ length: n }, () => []);
   for (const [a, b, w] of edges) { f[a].push(b); r[b].push(a); if (ways[w].both) { f[b].push(a); r[a].push(b); } }
-  const walk = (adj, s) => { const seen = new Uint8Array(n), st = [s]; seen[s] = 1; while (st.length) for (const v of adj[st.pop()]) if (!seen[v]) { seen[v] = 1; st.push(v); } return seen; };
-  let best = new Uint8Array(n), size = 0; const tried = new Uint8Array(n);
-  for (let s = 0; s < n && size < n / 2; s++) {
-    if (tried[s]) continue;
-    const A = walk(f, s), B = walk(r, s); let c = 0; const m = A.map((x, i) => { const k = x & B[i]; c += k; tried[i] |= k; return k; });
-    if (c > size) { size = c; best = m; }
+  const seen = new Uint8Array(n), order = [], main = new Uint8Array(n), comp = new Int32Array(n), size = [], done = new Uint8Array(n);
+  for (let s = 0; s < n; s++) {
+    if (seen[s]) continue; seen[s] = 1; const st = [[s, 0]];
+    while (st.length) { const t = st.at(-1); if (t[1] < f[t[0]].length) { const v = f[t[0]][t[1]++]; if (!seen[v]) { seen[v] = 1; st.push([v, 0]); } } else { order.push(t[0]); st.pop(); } }
   }
-  return best;
+  for (const s of order.reverse()) {
+    if (done[s]) continue; done[s] = 1; const c = [s];
+    for (let i = 0; i < c.length; i++) for (const v of r[c[i]]) if (!done[v]) { done[v] = 1; c.push(v); }
+    for (const v of c) { comp[v] = size.length; if (c.length >= 60) main[v] = 1; }
+    size.push(c.length);
+  }
+  return { main, comp, size };
 }
 
 export function prepare(data) {
@@ -69,7 +76,7 @@ export function prepare(data) {
     out[a].push(e);
     if (way.both) out[b].push({ a: b, b: a, w, len, grade: -gr[i], drop: -e.drop });
   });
-  return { ...data, out, main: mainNet(data.edges, data.ways, data.nodes.length) };
+  return { ...data, out, ...mainNet(data.edges, data.ways, data.nodes.length) };
 }
 
 export function nearest(g, p) {
@@ -79,6 +86,34 @@ export function nearest(g, p) {
     if (x < score) { score = x; best = i; }
   }
   return { node: best, dist: dist(g.nodes[best], p) };
+}
+
+// 把起终点接入网络。人在雪道上时只接最近的点；在村镇、雪道外或孤立的小练习坡时，
+// 还可步行到附近各片雪道的最近点和缆车站（限制高差，避免翻越山坡）
+function access(g, p, isStart) {
+  const link = g.ways.findIndex((w) => w.kind === 'link'), at = p.at ?? g.nodes[p.node], near = p.at ? nearest(g, at) : { node: p.node, dist: 0 };
+  const z = g.nodes[near.node][2], pick = new Map([[near.node, near.dist]]);
+  if (link >= 0 && (p.place || near.dist > 60 || g.size[g.comp[near.node]] < 150)) {
+    const best = new Map(), lift = new Uint8Array(g.nodes.length);
+    if (isStart) g.out.forEach((es, i) => { if (es.some((e) => g.ways[e.w].kind === 'lift' && e.drop < 0)) lift[i] = 1; });
+    g.nodes.forEach((n, i) => {
+      if (Math.abs(n[0] - at[0]) > 0.013 || Math.abs(n[2] - z) > 80) return;
+      const d = dist(n, at); if (d > 1300) return;
+      if (lift[i] && d < 700) pick.set(i, d);
+      const c = g.comp[i]; if (g.main[i] && d < (best.get(c)?.[1] ?? Infinity)) best.set(c, [i, d]);
+    });
+    for (const [i, d] of best.values()) pick.set(i, d);
+  }
+  return { at: [at[0], at[1], z], link, list: [...pick] };
+}
+/** p: {node, at?: [lat, lon], place?: 是否村镇} → 可直接传给 plan 的图与起终点编号 */
+export function connect(g, from, to) {
+  const A = access(g, from, true), B = access(g, to, false), n = g.nodes.length;
+  if (A.link < 0) return [g, from.node, to.node];
+  const out = g.out.slice(), nodes = [...g.nodes, A.at, B.at], edge = (a, b, len) => ({ a, b, w: A.link, len: Math.max(1, len), grade: 0, drop: 0 });
+  out.push(A.list.map(([i, d]) => edge(n, i, d)), []);
+  for (const [i, d] of B.list) out[i] = [...out[i], edge(i, n + 1, d)];
+  return [{ ...g, nodes, out }, n, n + 1];
 }
 
 const PROFILES = {
@@ -122,7 +157,7 @@ function dijkstra(g, from, goals, opt, blocked, weight, penal) {
       let s = edgeSeconds(way, e.len, e.drop, opt, e.grade);
       if (way.kind === 'lift') {
         if (opt.missed?.(way, T[u])) continue; // 到达时已过末班
-        s += opt.wait * 60;
+        s += waitSeconds(way, opt);
       }
       let c = weight(way, s); if (penal?.has(e.w)) c *= 2.2;
       if (D[u] + c < D[e.b]) { D[e.b] = D[u] + c; T[e.b] = T[u] + s; prev[e.b] = e; push(D[e.b], e.b); }
@@ -165,7 +200,7 @@ function build(g, path, opt) {
     const way = g.ways[w], pts = [g.nodes[edges[0].a], ...edges.map((e) => g.nodes[e.b])];
     const len = edges.reduce((s, e) => s + e.len, 0), drop = pts[0][2] - pts.at(-1)[2];
     const ride = edges.reduce((s, e) => s + edgeSeconds(g.ways[e.w], e.len, e.drop, opt, e.grade), 0);
-    const wait = way.kind === 'lift' ? opt.wait * 60 : 0;
+    const wait = way.kind === 'lift' ? waitSeconds(way, opt) : 0;
     return {
       kind: way.kind, wayIds: [...new Set(edges.map((e) => e.w).filter((x) => sameRun(g.ways[x], way) || x === w))], name: way.name, ref: way.ref, diff: way.diff, type: way.type,
       len, drop, avg: len ? drop / len : 0, max: way.kind === 'piste' ? steepest(pts) : 0, wait, seconds: ride + wait, pts,

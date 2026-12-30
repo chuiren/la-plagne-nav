@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepare, plan, nearest, steepest } from '../public/router.js';
+import { prepare, plan, connect, nearest, steepest } from '../public/router.js';
 import { matchStatus, norm } from '../public/match.js';
 
 // 人造小雪场：0 山脚 →(缆车A)→ 1 山顶 →(红 R / 蓝 B)→ 2 对面村；另有绕行缆车 C 0→3 →蓝 D→ 2
@@ -59,4 +59,10 @@ test('Haut/Bas 分段与同名厢缆/拖牵', () => {
   const m = matchStatus(ways, [{ kind: 'piste', name: 'LEVASSET HAUT', status: 'open' }, { kind: 'piste', name: 'LEVASSET BAS', status: 'closed' }, { kind: 'piste', name: 'ROSSA', status: 'open' },
     { kind: 'lift', name: 'MONTALBERT', surface: false, status: 'open' }, { kind: 'lift', name: 'MONTALBERT', surface: true, status: 'closed' }]);
   assert.deepEqual(m.status, { 2: 'open', 3: 'open', 4: 'closed' });
+});
+test('起点在孤立练习坡旁：步行到附近缆车站', () => {
+  const h = prepare({ nodes: [[45.5, 6.6, 1500], [45.5, 6.62, 2000], [45.503, 6.6, 1510], [45.5031, 6.6, 1505]], ways: [{ id: 'L', kind: 'lift', name: 'L', type: 'gondola' }, { id: 'P', kind: 'piste', name: 'P', diff: 'novice' }, { id: 'link', kind: 'link' }], edges: [[0, 1, 0, 1600], [2, 3, 1, 12]] });
+  const [cg, a, b] = connect(h, { node: 2, at: [45.503, 6.6] }, { node: 1 });
+  const r = plan(cg, a, b, opt).routes[0];
+  assert.deepEqual(r.legs.map((l) => l.kind), ['link', 'lift']); assert.ok(Math.abs(r.walkLen - 334) < 3);
 });

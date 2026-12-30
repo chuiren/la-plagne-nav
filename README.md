@@ -1,6 +1,7 @@
-# La Plagne 滑雪导航
+# 滑雪导航：La Plagne 与 Dolomiti Superski
 
-在线使用：<https://chuiren.github.io/la-plagne-nav/>
+- La Plagne：<https://chuiren.github.io/la-plagne-nav/>
+- Dolomiti Superski：<https://chuiren.github.io/la-plagne-nav/dolomiti/>
 
 输入起点（搜索、GPS 或地图选点）和目的地，自动规划雪道与缆车，给出多条路线，并标出每段的难度、长度、平均/最陡坡度和预计耗时。
 
@@ -33,6 +34,15 @@
 
 `npm run build:data` 重新生成 `public/data/`，建议每季开始前运行一次。
 
+### Dolomiti Superski
+
+`npm run build:data -- --resort dolomiti` 生成 `public/dolomiti/data/`。
+
+- 开放状态、运行时间和官方难度来自 [South Tyrol Open Data Hub](https://opendatahub.com)（CC0，数据方 dolomitisuperski.com），浏览器直接读取，不经 GitHub 定时任务。官方数据约每 2 小时同步一次，临时停运可能未及时反映。
+- 官方条目按坐标、编号和名称对应到地图，编号写入 `resort.json` 的 `oid`，规则见 `scripts/official-dolomiti.mjs`。目前对应上 408/438 条缆车、约 78% 的雪道长度，其余显示“开放状态未知”。
+- 地图与官方难度不同时取较难的。
+- 滑雪巴士和火车按至少候车 15 分钟估算，不含时刻表；官方没有坐标的巴士未收录。
+
 ## 规则
 
 - 官方状态不是 `OPEN` 的一律视为关闭；延误、大风停运也算关闭。
@@ -40,6 +50,6 @@
 - 到达时已过末班的缆车不会被安排。
 - 官方状态中断后，旧数据最多沿用 30 分钟，并注明“可能已过时”（GitHub Pages 版为 90 分钟）。
 - 耗时 = 排队 + 乘坐 + 滑行。滑行速度按水平、难度和坡度估算，见 `public/router.js` 顶部的常量。
-- 范围只含 La Plagne，不含 Les Arcs、Peisey-Vallandry 和 Vanoise Express。
+- La Plagne 版只含 La Plagne，不含 Les Arcs、Peisey-Vallandry 和 Vanoise Express。
 
 官方 JSON 不是有文档承诺的公开 API，格式可能变化；公开发布前请先征得雪场同意。

@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Dolomiti Superski 滑雪导航</title>
+<meta name="theme-color" content="#12304a"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="../icon.svg">
+<link rel="stylesheet" href="../vendor/leaflet.css"><link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<main id="map" aria-label="Dolomiti Superski 雪道地图"></main>
+<aside id="panel">
+  <header><h1>Dolomiti Superski 滑雪导航</h1><button id="live" class="live" type="button" aria-live="polite">正在读取开放状态…</button></header>
+  <nav role="tablist"><button role="tab" id="tab-nav" aria-selected="true" aria-controls="view-nav">路线</button><button role="tab" id="tab-list" aria-selected="false" aria-controls="view-list">雪道和缆车</button></nav>
+  <section id="view-nav" role="tabpanel" aria-labelledby="tab-nav">
+    <form id="form" autocomplete="off">
+      <div class="field"><label for="from">从</label><input id="from" placeholder="搜索地点、雪道或缆车" role="combobox" aria-expanded="false" aria-controls="from-list" aria-autocomplete="list">
+        <button type="button" id="gps">定位</button><button type="button" class="pick" data-for="from">地图选点</button><ul id="from-list" class="sugg" role="listbox" hidden></ul></div>
+      <div class="field"><label for="to">到</label><input id="to" placeholder="想去哪里？" role="combobox" aria-expanded="false" aria-controls="to-list" aria-autocomplete="list">
+        <button type="button" id="swap">对调</button><button type="button" class="pick" data-for="to">地图选点</button><ul id="to-list" class="sugg" role="listbox" hidden></ul></div>
+      <div class="opts">
+        <label>滑行水平<select id="level"><option value="beginner">初级</option><option value="intermediate" selected>中级</option><option value="expert">高级</option></select></label>
+        <label>最难可滑<select id="maxDiff"><option value="0">绿道</option><option value="1">蓝道</option><option value="2" selected>红道</option><option value="3">黑道</option></select></label>
+        <label>缆车排队<select id="wait"><option value="2">约 2 分钟</option><option value="5" selected>约 5 分钟</option><option value="10">约 10 分钟</option><option value="20">约 20 分钟</option></select></label>
+      </div>
+      <label class="chk"><input type="checkbox" id="ahead">提前规划：不考虑当前关闭状态和运行时间</label>
+    </form>
+    <p id="msg" role="status"></p>
+    <div id="routes"></div>
+  </section>
+  <section id="view-list" role="tabpanel" aria-labelledby="tab-list" hidden>
+    <div class="filter"><input id="q" type="search" placeholder="按名称筛选" aria-label="按名称筛选"><select id="area" aria-label="滑雪区"><option value="">全部滑雪区</option></select><select id="kind" aria-label="类型"><option value="lift">缆车</option><option value="piste">雪道</option></select><select id="st" aria-label="状态"><option value="">全部状态</option><option value="open">开放</option><option value="closed">关闭</option><option value="unknown">未知</option></select></div>
+    <p id="listinfo" class="hint"></p><ul id="list"></ul>
+  </section>
+  <footer>坡度由 30 米高程网格估算，耗时为估计值。以现场标识和雪道巡逻员指示为准。<br>开放状态来自 Dolomiti Superski，经 South Tyrol Open Data Hub 发布（CC0），约每 2 小时同步，临时停运可能未及时反映。<br>雪道数据 © OpenStreetMap 贡献者（ODbL），高程 SRTM。<a href="../">La Plagne 版</a><span id="gen"></span></footer>
+</aside>
+<script src="../vendor/leaflet.js"></script><script>window.RESORT = { id: 'dolomiti', feed: 'dss', every: 300, reach: 1200, sync: ' 读取' };</script><script type="module" src="../app.js"></script>
+</body>
+</html>
