@@ -12,7 +12,7 @@ const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStor
 
 const g = prepare(await (await fetch('data/resort.json')).json());
 const title = (w) => (w.name && w.ref && !w.name.includes(w.ref) ? `${w.name}（${w.ref}）` : w.name) || (w.ref ? `${w.kind === 'lift' ? '缆车' : '雪道'} ${w.ref}` : w.kind === 'lift' ? '未命名缆车' : w.kind === 'piste' ? `未命名${DIFF_LABEL[w.diff]}` : '步行连接');
-const S = { from: null, to: null, live: {}, hours: {}, manual: {}, routes: [], sel: 0, pick: null, feed: null };
+const S = { from: null, to: null, live: {}, hours: {}, manual: {}, dep: 0, asOf: null, routes: [], sel: 0, pick: null, feed: null };
 // 手动标记只在当天有效
 const MK = R.id === 'plagne' ? 'manual' : 'manual-' + R.id, areaName = (a) => g.areas?.[a] ?? '';
 const today = new Date().toLocaleDateString('sv'), saved = store(MK); if (saved?.day === today) S.manual = saved.v;
@@ -129,13 +129,16 @@ const say = (t, warn) => { $('msg').textContent = t; $('msg').classList.toggle('
 function clearRoutes() { S.routes = []; $('routes').innerHTML = ''; routeLayer.clearLayers(); paint(); }
 function route(keepMsg) {
   clearRoutes(); if (!S.from || !S.to) { if (!keepMsg) say(S.from ? '再选择目的地。' : '选择起点和目的地后会自动规划路线。'); return; }
-  const st = {}, ahead = $('ahead').checked; if (!ahead) for (const w of g.ways) { const v = statusOf(w.id); if (v) st[w.id] = v; }
+  const st = {}, ahead = $('ahead').checked, now = secNow(); if (!ahead) for (const w of g.ways) { const v = statusOf(w.id); if (v && !(v === 'closed' && !S.manual[w.id] && offHours(w, now))) st[w.id] = v; }
+  const [hh, mm] = $('dep').value.split(':').map(Number); S.dep = $('dep').value ? hh * 3600 + mm * 60 : now;
+  const useHours = !ahead || !!$('dep').value;
   const same = S.from.node === S.to.node, [cg, a, b] = connect(g, S.from, S.to);
-  const r = same ? { routes: [], reason: 'same' } : plan(cg, a, b, { level: $('level').value, wait: +$('wait').value, maxDiff: +$('maxDiff').value, missed: ahead ? null : missed }, st);
+  const r = same ? { routes: [], reason: 'same' } : plan(cg, a, b, { level: $('level').value, wait: +$('wait').value, maxDiff: +$('maxDiff').value, depart: S.dep, hours: useHours ? ranges : null }, st);
   if (!r.routes.length) {
-    say(r.reason === 'same' ? '起点和目的地在同一位置。' : r.reason === 'closed' ? `目前没有可走的路线，因为这些已关闭：${[...new Set(r.blockers.map(title))].join('、')}。` : r.reason === 'late' ? '按当前时间出发，途中的缆车已过末班，无法到达。要规划其他时间，请勾选“提前规划”。' : r.reason === 'difficulty' ? `只用${$('maxDiff').selectedOptions[0].text}及以下的雪道到不了。可以调高“最难可滑”。` : g.areas ? '这两处的雪道和缆车不相连，需要乘巴士或开车前往。' : '雪道和缆车网络中没有连接这两点的路线。', true); return;
+    say(r.reason === 'same' ? '起点和目的地在同一位置。' : r.reason === 'closed' ? `目前没有可走的路线，因为这些已关闭：${[...new Set(r.blockers.map(title))].join('、')}。` : r.reason === 'late' ? lateText(r) : r.reason === 'difficulty' ? `只用${$('maxDiff').selectedOptions[0].text}及以下的雪道到不了。可以调高“最难可滑”。` : g.areas ? '这两处的雪道和缆车不相连，需要乘巴士或开车前往。' : '雪道和缆车网络中没有连接这两点的路线。', true); return;
   }
-  if (!keepMsg) say(ahead ? '提前规划：假定所有雪道和缆车都开放。' : S.feed?.items?.length ? '' : '没有实时开放状态，路线按全部开放计算。出发前请核对现场信息。', true);
+  const night = !ahead && S.feed?.items?.length && R.feed !== 'dss' && allOff(now);
+  if (!keepMsg) say(night ? '现在不在运行时间内，无法得知届时哪些会停运，路线按都会开放计算。出发前请再看一次实时状态。' : ahead ? (useHours ? '提前规划：假定都会开放，并按今天的运行时间检查末班。' : '提前规划：假定所有雪道和缆车都开放。填写出发时间可检查末班。') : S.feed?.items?.length ? '' : '没有实时开放状态，路线按全部开放计算。出发前请核对现场信息。', true);
   S.routes = r.routes; S.sel = 0; renderRoutes(true);
 }
 function profile(r) {
@@ -144,15 +147,37 @@ function profile(r) {
   return `<svg class="prof" viewBox="0 0 376 76" preserveAspectRatio="none" role="img" aria-label="海拔剖面，${Math.round(lo)} 至 ${Math.round(hi)} 米"><text x="0" y="14" font-size="11" fill="#53677a">${Math.round(hi)}</text><text x="0" y="70" font-size="11" fill="#53677a">${Math.round(lo)}</text>` +
     r.legs.map((l) => { let px = x; const d = l.pts.map((p, i) => { if (i) px += dist(l.pts[i - 1], p); return `${X(Math.min(px, x + l.len))},${Y(p[2])}`; }).join(' '); x += l.len; return `<polyline points="${d}" fill="none" vector-effect="non-scaling-stroke" stroke-width="3" stroke-linejoin="round" stroke="${l.kind === 'piste' ? COL[l.diff] : l.kind === 'lift' ? '#6b7d8e' : '#a9b9c6'}" ${l.kind === 'lift' ? 'stroke-dasharray="5 4"' : ''}/>`; }).join('') + '</svg>';
 }
-const clock = (s) => new Date(Date.now() + s * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' });
-const missed = (w, t) => { const h = S.hours[w.id]; return !!h && clock(t) > h.at(-1)[1]; };
+const secNow = () => { const [h, m, x] = new Date().toLocaleTimeString('en-GB', { timeZone: 'Europe/Paris' }).split(':').map(Number); return h * 3600 + m * 60 + x; };
+const hm = (t) => { const m = Math.floor(t / 60) % 1440; return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`; };
+const clock = (s) => hm(S.dep + s), toSec = (x) => { const [h, m] = x.split(':').map(Number); return h * 3600 + m * 60; };
+const ranges = (w) => S.hours[w.id]?.map((x) => x.map(toSec));
+// La Plagne 收班后全部显示关闭，这不等于当天或第二天不开。雪道没有运行时间，以多数缆车是否在运行时间内为准。
+// Dolomiti 的官方状态是全天状态，夜里的“关闭”就是停运，不作此处理
+let off = { m: -1 };
+function allOff(now) {
+  const m = Math.floor(now / 60); if (off.m === m && off.h === S.hours) return off.v;
+  const L = Object.values(S.hours); return (off = { m, h: S.hours, v: L.length > 0 && L.filter((h) => now < toSec(h[0][0]) || now > toSec(h.at(-1)[1])).length > L.length * 0.8 }).v;
+}
+const offHours = (w, now) => { if (R.feed === 'dss') return false; const h = ranges(w); return h ? now < h[0][0] || now > h.at(-1)[1] : allOff(now); };
+function lateText(r) {
+  const m = r.missed, at = m ? `预计 ${hm(m.at)} 才能坐上 ${title(m.leg)}，已过末班 ${hm(m.leg.ranges.at(-1)[1])}。` : '';
+  return `${hm(S.dep)} 出发赶不上途中的缆车：${at}${r.latest == null ? '这条路线一天内走不完。' : `按最快路线，最晚需在 ${hm(r.latest)} 出发。`}`;
+}
+function safety(r) {
+  if (!r.lifts || ($('ahead').checked && !$('dep').value)) return '';
+  const na = r.noHours ? `${r.noHours} 趟缆车的运行时间未知，无法预判` : '', old = S.asOf ? `（运行时间为 ${S.asOf} 的数据）` : '';
+  if (r.latest == null) return `<div class="safe na">${na || '缆车运行时间未知，无法预判'}</div>`;
+  const tight = r.spare < 1800;
+  return `<div class="safe${tight ? ' tight' : ''}">${tight ? '衔接很紧' : r.noHours ? '已知时间的缆车都能赶上' : '缆车都能赶上'}：途中最多可耽搁 ${min(Math.floor(r.spare / 60) * 60)}，最晚 ${hm(r.latest)} 出发${old}${na ? `。另有 ${na}` : ''}</div>`;
+}
 const hrs = (h) => (h ? `，${esc(h.map((x) => x.join('–')).join('、'))}` : '');
 function warnLeg(l) {
-  const out = l.type === 'skibus' || l.type === 'train' ? ['按班次运行，请先查时刻表'] : []; if (l.kind === 'link' || $('ahead').checked) return '';
-  if (S.feed?.items?.length && l.wayIds.some((i) => !statusOf(g.ways[i].id))) out.push('开放状态未知');
-  const h = l.kind === 'lift' && S.hours[g.ways[l.wayIds[0]].id], at = clock(l.startsAt);
-  if (h && !h.some(([o, c]) => at >= o && at <= c)) { const nx = h.find(([o]) => o > at); if (nx) out.push(`预计 ${at} 到达，${nx[0]} 才开始运行`); }
-  else if (h) { const end = h.find(([o, c]) => at >= o && at <= c)[1]; if (clock(l.startsAt + l.wait + 900) > end) out.push(`末班 ${end}，时间很紧`); }
+  const out = l.type === 'skibus' || l.type === 'train' ? ['按班次运行，请先查时刻表'] : []; if (l.kind === 'link') return '';
+  if (!$('ahead').checked && S.feed?.items?.length && l.wayIds.some((i) => !statusOf(g.ways[i].id))) out.push('开放状态未知');
+  if (l.kind === 'lift') {
+    if (l.hold > 60) out.push(`需等到 ${hm(S.dep + l.startsAt + l.hold)} 开始运行`);
+    if (l.slack < 1800) out.push(`离末班只剩 ${min(l.slack)}`);
+  }
   return out.length ? `<div class="w">${esc(out.join('；'))}</div>` : '';
 }
 function renderRoutes(fit) {
@@ -160,8 +185,8 @@ function renderRoutes(fit) {
     const sel = i === S.sel, mix = Object.entries(r.byDiff);
     return `<article class="route${sel ? ' sel' : ''}"><button class="rh" data-i="${i}" aria-expanded="${sel}"><span class="rt"><b>${min(r.seconds)}</b><span class="lab">${r.labels.join('、')}</span><span class="eta">${clock(r.seconds)} 到达</span></span>
     <div class="facts">滑行 ${km(r.pisteLen)}，下降 ${Math.round(r.down)} 米，缆车 ${r.lifts} 趟${r.walkLen > 30 ? `，步行 ${km(r.walkLen)}` : ''}，最陡 ${pct(r.max)}<br>${mix.map(([d, m]) => `${DIFF_LABEL[d]} ${km(m)}`).join('，')}</div>
-    <div class="bar">${r.legs.map((l) => `<i class="${l.kind === 'piste' ? l.diff : ''}" style="flex:${l.seconds}${l.kind === 'piste' ? '' : `;background:${l.kind === 'lift' ? '#6b7d8e' : '#cbd6df'}`}"></i>`).join('')}</div></button>
-    ${sel ? profile(r) + `<ol class="legs">${r.legs.map((l, j) => `<li data-leg="${j}"><span class="dot ${l.kind === 'piste' ? l.diff : l.kind}"></span><div><div class="n">${esc(title(l))}</div><div class="d">${l.kind === 'piste' ? `${DIFF_LABEL[l.diff]}，${km(l.len)}，平均坡度 ${pct(l.avg)}，最陡 ${pct(l.max)}，下降 ${Math.round(l.drop)} 米` : l.kind === 'lift' ? `${TYPE[l.type] ?? '拖牵'}，${km(l.len)}，${l.drop <= 0 ? '上升' : '下降'} ${Math.abs(Math.round(l.drop))} 米，含排队 ${min(l.wait)}` : km(l.len)}</div>${warnLeg(l)}</div><time>${min(l.seconds)}</time></li>`).join('')}</ol>` : ''}</article>`;
+    ${safety(r)}<div class="bar">${r.legs.map((l) => `<i class="${l.kind === 'piste' ? l.diff : ''}" style="flex:${l.seconds}${l.kind === 'piste' ? '' : `;background:${l.kind === 'lift' ? '#6b7d8e' : '#cbd6df'}`}"></i>`).join('')}</div></button>
+    ${sel ? profile(r) + `<ol class="legs">${r.legs.map((l, j) => `<li data-leg="${j}"><span class="dot ${l.kind === 'piste' ? l.diff : l.kind}"></span><div><div class="n">${esc(title(l))}</div><div class="d">${l.kind === 'piste' ? `${DIFF_LABEL[l.diff]}，${km(l.len)}，平均坡度 ${pct(l.avg)}，最陡 ${pct(l.max)}，下降 ${Math.round(l.drop)} 米` : l.kind === 'lift' ? `${TYPE[l.type] ?? '拖牵'}，${km(l.len)}，${l.drop <= 0 ? '上升' : '下降'} ${Math.abs(Math.round(l.drop))} 米，含排队 ${min(l.queue)}${l.board ? `<br>预计 ${hm(l.board)} 上车，末班 ${hm(l.close)}` : ''}` : km(l.len)}</div>${warnLeg(l)}</div><time>${min(l.seconds)}</time></li>`).join('')}</ol>` : ''}</article>`;
   }).join('');
   routeLayer.clearLayers(); const r = S.routes[S.sel], ll = (l) => l.pts.map((p) => [p[0], p[1]]);
   for (const l of r.legs) L.polyline(ll(l), { color: '#ffc400', weight: 12, opacity: 0.95, interactive: false }).addTo(routeLayer);
@@ -174,7 +199,7 @@ $('routes').onclick = (e) => {
   else if (l) map.fitBounds(L.latLngBounds(S.routes[S.sel].legs[+l.dataset.leg].pts.map((p) => [p[0], p[1]])).pad(0.3), { maxZoom: 16 });
 };
 const prefs = store('prefs'); for (const k of ['level', 'maxDiff', 'wait']) { if (prefs?.[k]) $(k).value = prefs[k]; $(k).onchange = () => { store('prefs', { level: $('level').value, maxDiff: $('maxDiff').value, wait: $('wait').value }); route(); }; }
-$('ahead').onchange = () => route();
+$('ahead').onchange = () => route(); $('dep').onchange = () => route(); $('now').onclick = () => { $('dep').value = ''; route(); };
 $('form').onsubmit = (e) => e.preventDefault();
 
 // ---------- 状态 ----------
@@ -203,7 +228,7 @@ async function loadFeed() {
   if (!r.ok) throw new Error(r.status);
   const f = await r.json(), age = Date.now() - Date.parse(f.fetchedAt);
   // 静态部署的状态会有延迟：超过 15 分钟提示，超过 90 分钟弃用
-  if (feedUrl === 'status.json') { if (!(age < 90 * 6e4)) return { error: 'old', items: [] }; f.stale = age > 15 * 6e4; }
+  if (feedUrl === 'status.json') { if (!(age < 90 * 6e4)) return { error: 'old', items: [], past: f }; f.stale = age > 15 * 6e4; }
   return f;
 }
 async function refresh() {
@@ -211,10 +236,15 @@ async function refresh() {
   // 断网时沿用上次数据，但超过 30 分钟就不再当作实时状态使用
   if (!feed.items?.length && S.feed?.items?.length && Date.now() - Date.parse(S.feed.fetchedAt) < 18e5) feed = { ...S.feed, stale: true };
   const before = JSON.stringify(S.live); S.feed = feed;
-  const m = R.feed === 'dss' ? matchDss(feed.items ?? []) : matchStatus(g.ways, feed.items ?? []); S.live = m.status; S.hours = m.hours;
+  const m = R.feed === 'dss' ? matchDss(feed.items ?? []) : matchStatus(g.ways, feed.items ?? []); S.live = m.status;
+  // 状态过期或断网时不再采信，但运行时间表逐日变化很小，继续用于预判末班
+  const past = feed.past ?? store('last-' + R.id), had = Object.keys(S.hours).length;
+  if (feed.items?.length) { S.hours = m.hours; S.asOf = null; if (R.feed !== 'dss') store('last-' + R.id, { items: feed.items.filter((i) => i.hours?.length), fetchedAt: feed.fetchedAt }); }
+  else if (R.feed === 'dss') S.hours = m.hours;
+  else if (past?.items) { S.hours = matchStatus(g.ways, past.items).hours; S.asOf = new Date(past.fetchedAt).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric', timeZone: 'Europe/Paris' }); }
   const lv = $('live'), ok = feed.items?.length > 0; lv.className = 'live ' + (ok && !feed.stale ? 'ok' : 'bad');
   if (ok) { const n = (k) => { const x = feed.items.filter((i) => i.kind === k); return `${x.filter((i) => i.status === 'open').length}/${x.length}`; }; lv.textContent = `缆车开放 ${n('lift')}，雪道开放 ${n('piste')}（${new Date(feed.fetchedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: 'Europe/Paris' })}${feed.stale ? '，可能已过时' : R.sync || ' 更新'}）`; } else lv.textContent = '暂无实时开放状态，点此重试';
-  paint(); renderList(); if (JSON.stringify(S.live) !== before && S.from && S.to) route();
+  paint(); renderList(); if ((JSON.stringify(S.live) !== before || !had && Object.keys(S.hours).length) && S.from && S.to) route();
 }
 $('live').onclick = refresh; setInterval(() => { if (!document.hidden) refresh(); }, R.every * 1000); document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 function renderList() {

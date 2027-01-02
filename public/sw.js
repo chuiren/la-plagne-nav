@@ -1,5 +1,5 @@
 // 应用与地图数据离线可用；开放状态永不从缓存返回，避免把旧状态当成实时状态。
-const C = 'plagne-v3', OWN = 'plagne-', FILES = ['./', 'app.js', 'router.js', 'match.js', 'style.css', 'icon.svg', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/images/layers.png', 'vendor/images/layers-2x.png', 'data/resort.json', 'data/hillshade.png'];
+const C = 'plagne-v4', OWN = 'plagne-', FILES = ['./', 'app.js', 'router.js', 'match.js', 'style.css', 'icon.svg', 'manifest.webmanifest', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/images/layers.png', 'vendor/images/layers-2x.png', 'data/resort.json', 'data/hillshade.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(C).then((c) => c.addAll(FILES)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((x) => x.startsWith(OWN) && x !== C).map((x) => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {

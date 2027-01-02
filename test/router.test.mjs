@@ -49,10 +49,26 @@ test('名称匹配：重音/类型词/颜色/矛盾状态', () => {
   assert.deepEqual(m.status, { 1: 'closed', 2: 'open' });
   assert.equal(m.unmatched.length, 1);
 });
-test('过末班的缆车不会被安排', () => {
-  const x = plan(g, 0, 2, { ...opt, missed: (w) => w.id === 'A' });
+const H = 3600, at = (m) => ({ ...opt, depart: 15 * H, hours: (w) => m[w.id] });
+test('过末班的缆车不会被安排，并给出最晚出发时间', () => {
+  const x = plan(g, 0, 2, at({ A: [[9 * H, 15 * H + 60]] })); // 排队 4 分钟后已过 15:01
   assert.ok(x.routes.length); for (const r of x.routes) assert.equal(names(r), 'C>D');
-  assert.equal(plan(g, 0, 2, { ...opt, missed: () => true }).reason, 'late');
+  const y = plan(g, 0, 2, at({ A: [[9 * H, 14.5 * H]], C: [[9 * H, 14 * H]] }));
+  assert.equal(y.reason, 'late'); assert.equal(y.missed.leg.name, 'A'); assert.equal(y.latest, 14.5 * H - 240);
+});
+test('转接缆车按到站时刻而不是出发时刻判断', () => {
+  const h = prepare({ nodes: [[45.5, 6.6, 1500], [45.5, 6.62, 2000], [45.5, 6.64, 1600], [45.5, 6.66, 2100]], ways: [{ id: 'A', kind: 'lift', name: 'A', type: 'gondola' }, { id: 'P', kind: 'piste', name: 'P', diff: 'easy' }, { id: 'B', kind: 'lift', name: 'B', type: 'gondola' }], edges: [[0, 1, 0, 1600], [1, 2, 1, 3000], [2, 3, 2, 1600]] });
+  // 15:00 出发时 B 仍开着（末班 15:15），但约 15:23 才能坐上
+  const o = at({ A: [[9 * H, 17 * H]], B: [[9 * H, 15.25 * H]] }), x = plan(h, 0, 3, o);
+  assert.equal(x.reason, 'late'); assert.equal(x.missed.leg.name, 'B');
+  const ok = plan(h, 0, 3, { ...o, depart: x.latest }); assert.equal(ok.routes.length, 1); assert.ok(ok.routes[0].spare >= 0 && ok.routes[0].spare < 60);
+  assert.equal(plan(h, 0, 3, { ...o, depart: x.latest + 60 }).reason, 'late');
+});
+test('未开门时等到开门；余量不足时另给更稳妥的路线', () => {
+  const r = plan(g, 0, 2, { ...at({ A: [[16 * H, 17 * H]], C: [[16 * H, 17 * H]] }) }).routes[0];
+  assert.equal(r.legs[0].hold, H); assert.ok(r.seconds > H);
+  const s = plan(g, 0, 2, at({ A: [[9 * H, 15 * H + 600]], C: [[9 * H, 17 * H]] })).routes;
+  assert.ok(s.find((x) => names(x) === 'A>R').spare < 1800); assert.equal(names(s.find((x) => x.labels.includes('更稳妥'))), 'C>D');
 });
 test('Haut/Bas 分段与同名厢缆/拖牵', () => {
   const ways = [{ id: '1', kind: 'piste', name: 'Levasset', diff: 'easy' }, { id: '2', kind: 'piste', name: 'Rossa Bas', diff: 'easy' }, { id: '3', kind: 'lift', name: 'Montalbert', type: 'gondola' }, { id: '4', kind: 'lift', name: 'Montalbert', type: 'drag_lift' }];

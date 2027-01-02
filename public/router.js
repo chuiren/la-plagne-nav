@@ -116,6 +116,30 @@ export function connect(g, from, to) {
   return [{ ...g, nodes, out }, n, n + 1];
 }
 
+/** 到站后能否坐上缆车。ranges: [[开门秒, 末班秒]…]（当天零点起算），margin: 要求预留的秒数。坐不上返回 null */
+export function boarding(ranges, arrive, wait, margin = 0) {
+  if (!ranges?.length) return { at: arrive + wait, hold: 0 };
+  for (const [o, c] of ranges) {
+    const at = Math.max(arrive, o) + wait;
+    if (at <= c - margin) return { at, hold: Math.max(0, o - arrive), close: c, last: ranges.at(-1)[1] };
+  }
+  return null;
+}
+// 按给定出发时刻走一遍，返回第一趟赶不上的缆车
+function firstMissed(legs, depart) {
+  let t = depart;
+  for (const l of legs) {
+    if (l.kind === 'lift') { const b = boarding(l.ranges, t, l.queue); if (!b) return { leg: l, at: t + l.queue }; t = b.at + l.ride; } else t += l.ride;
+  }
+  return null;
+}
+// 全程都能赶上末班的最晚出发时刻（精确到分钟）；没有任何运行时间信息时返回 undefined，全天都赶不上时返回 null
+export function latestDeparture(legs) {
+  if (!legs.some((l) => l.ranges?.length)) return undefined;
+  let lo = -1, hi = 1440; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (firstMissed(legs, m * 60)) hi = m; else lo = m; }
+  return lo < 0 ? null : lo * 60;
+}
+
 const PROFILES = {
   fastest: { label: '最快', f: (w, s) => s },
   easiest: { label: '最轻松', f: (w, s) => (w.kind === 'piste' ? s * [0.9, 1, 3.5, 10][DIFF[w.diff] ?? 1] : s) },
@@ -156,8 +180,9 @@ function dijkstra(g, from, goals, opt, blocked, weight, penal) {
       const way = g.ways[e.w];
       let s = edgeSeconds(way, e.len, e.drop, opt, e.grade);
       if (way.kind === 'lift') {
-        if (opt.missed?.(way, T[u])) continue; // 到达时已过末班
-        s += waitSeconds(way, opt);
+        const q = waitSeconds(way, opt), b = opt.hours ? boarding(opt.hours(way), opt.depart + T[u], q, opt.margin) : { hold: 0 };
+        if (!b) continue; // 轮到上车时已过末班
+        s += q + b.hold;
       }
       let c = weight(way, s); if (penal?.has(e.w)) c *= 2.2;
       if (D[u] + c < D[e.b]) { D[e.b] = D[u] + c; T[e.b] = T[u] + s; prev[e.b] = e; push(D[e.b], e.b); }
@@ -200,24 +225,31 @@ function build(g, path, opt) {
     const way = g.ways[w], pts = [g.nodes[edges[0].a], ...edges.map((e) => g.nodes[e.b])];
     const len = edges.reduce((s, e) => s + e.len, 0), drop = pts[0][2] - pts.at(-1)[2];
     const ride = edges.reduce((s, e) => s + edgeSeconds(g.ways[e.w], e.len, e.drop, opt, e.grade), 0);
-    const wait = way.kind === 'lift' ? waitSeconds(way, opt) : 0;
+    const queue = way.kind === 'lift' ? waitSeconds(way, opt) : 0;
     return {
       kind: way.kind, wayIds: [...new Set(edges.map((e) => e.w).filter((x) => sameRun(g.ways[x], way) || x === w))], name: way.name, ref: way.ref, diff: way.diff, type: way.type,
-      len, drop, avg: len ? drop / len : 0, max: way.kind === 'piste' ? steepest(pts) : 0, wait, seconds: ride + wait, pts,
+      len, drop, avg: len ? drop / len : 0, max: way.kind === 'piste' ? steepest(pts) : 0, queue, ride, ranges: way.kind === 'lift' && opt.hours ? opt.hours(way) : null, pts,
     };
   }).filter((l) => l.len > 5);
   const sum = (k, f) => legs.filter((l) => l.kind === k).reduce((s, l) => s + f(l), 0);
-  let t = 0; for (const l of legs) { l.startsAt = t; t += l.seconds; }
+  let t = 0;
+  for (const l of legs) {
+    l.startsAt = t; l.hold = 0;
+    if (l.ranges?.length) { const b = boarding(l.ranges, opt.depart + t, l.queue); if (b) { l.hold = b.hold; l.board = b.at; l.close = b.close; l.slack = b.last - b.at; } }
+    l.seconds = l.hold + l.queue + l.ride; t += l.seconds;
+  }
+  const latest = opt.hours ? latestDeparture(legs) : undefined;
   const byDiff = {};
   for (const l of legs) if (l.kind === 'piste') byDiff[l.diff] = (byDiff[l.diff] ?? 0) + l.len;
   return {
     legs, seconds: t, pisteLen: sum('piste', (l) => l.len), liftLen: sum('lift', (l) => l.len), walkLen: sum('link', (l) => l.len),
     lifts: legs.filter((l) => l.kind === 'lift').length, down: sum('piste', (l) => Math.max(0, l.drop)),
-    max: Math.max(0, ...legs.map((l) => l.max)), byDiff,
+    max: Math.max(0, ...legs.map((l) => l.max)), byDiff, latest, spare: latest == null ? undefined : Math.min(...legs.map((l) => l.slack ?? Infinity)),
+    noHours: opt.hours ? legs.filter((l) => l.kind === 'lift' && !l.ranges?.length).length : 0,
   };
 }
 
-/** opt: {level, wait(分钟), maxDiff(0-3), missed?(way, 出发后秒数) => 是否已过末班}; status: wayId -> 'open'|'closed'|undefined */
+/** opt: {level, wait(分钟), maxDiff(0-3), depart?(当天秒数), hours?(way) => [[开门秒, 末班秒]…]}; status: wayId -> 'open'|'closed'|undefined */
 export function plan(g, from, to, opt, status = {}) {
   const goals = new Set([].concat(to));
   if (goals.has(from)) return { routes: [], reason: 'same' };
@@ -232,26 +264,29 @@ export function plan(g, from, to, opt, status = {}) {
     // 八成五以上重合、且缆车趟数与最高难度相同的，视为同一条路线
     const mine = new Set(path), hard = (x) => Math.max(0, ...Object.keys(x.byDiff).map((d) => DIFF[d]));
     const share = (x) => x.path.reduce((s, e) => s + (mine.has(e) ? e.len : 0), 0) / Math.max(x.path.reduce((s, e) => s + e.len, 0), path.reduce((s, e) => s + e.len, 0));
-    const dup = found.find((x) => x.sig === sig || (share(x) > 0.85 && x.lifts === r.lifts && hard(x) === hard(r)));
+    const dup = found.find((x) => x.sig === sig || (key !== 'safe' && share(x) > 0.85 && x.lifts === r.lifts && hard(x) === hard(r)));
     if (dup) { if (label !== '备选') dup.labels.push(label); return; }
     found.push({ ...r, sig, labels: [label], path });
   };
   for (const [k, p] of Object.entries(PROFILES)) add(k, p.label, dijkstra(g, from, goals, opt, blocked, p.f));
   if (!found.length) {
-    if (opt.missed && dijkstra(g, from, goals, { ...opt, missed: null }, blocked, PROFILES.fastest.f)) return { routes: [], reason: 'late' };
-    opt = { ...opt, missed: null };
+    const anyTime = opt.hours && dijkstra(g, from, goals, { ...opt, hours: null }, blocked, PROFILES.fastest.f);
+    if (anyTime) { const { legs } = build(g, anyTime, opt); return { routes: [], reason: 'late', missed: firstMissed(legs, opt.depart), latest: latestDeparture(legs) }; }
+    opt = { ...opt, hours: null };
     const p = dijkstra(g, from, goals, opt, tooHard, PROFILES.fastest.f);
     if (p) return { routes: [], reason: 'closed', blockers: [...new Set(p.map((e) => e.w).filter(closed))].map((w) => g.ways[w]) };
     if (dijkstra(g, from, goals, opt, closed, PROFILES.fastest.f)) return { routes: [], reason: 'difficulty' };
     return { routes: [], reason: 'disconnected' };
   }
+  // 余量不足半小时就再找一条每趟缆车都留足半小时的路线
+  if (opt.hours && Math.min(...found.map((r) => r.spare ?? Infinity)) < 1800) add('safe', '更稳妥', dijkstra(g, from, goals, { ...opt, margin: 1800 }, blocked, PROFILES.fastest.f));
   const isLink = (w) => g.ways[w].kind === 'link', used = new Set(found[0].path.map((e) => e.w).filter((w) => !isLink(w)));
   for (let i = 0; i < 3 && found.length < 4; i++) {
     const p = dijkstra(g, from, goals, opt, blocked, PROFILES.fastest.f, used);
     add('alt', '备选', p); p?.forEach((e) => { if (!isLink(e.w)) used.add(e.w); });
   }
   const best = Math.min(...found.map((r) => r.seconds));
-  const routes = found.filter((r) => r.seconds <= best * 2.5 + 900).sort((a, b) => a.seconds - b.seconds).slice(0, 5);
+  const routes = found.filter((r) => r.seconds <= best * 2.5 + 900 || r.labels.includes('更稳妥')).sort((a, b) => a.seconds - b.seconds).slice(0, 6);
   routes.forEach((r) => { delete r.path; });
   return { routes };
 }
