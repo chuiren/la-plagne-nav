@@ -12,7 +12,7 @@ const store = (k, v) => { try { if (v === undefined) return JSON.parse(localStor
 
 const g = prepare(await (await fetch('data/resort.json')).json());
 const title = (w) => (w.name && w.ref && !w.name.includes(w.ref) ? `${w.name}（${w.ref}）` : w.name) || (w.ref ? `${w.kind === 'lift' ? '缆车' : '雪道'} ${w.ref}` : w.kind === 'lift' ? '未命名缆车' : w.kind === 'piste' ? `未命名${DIFF_LABEL[w.diff]}` : '步行连接');
-const S = { from: null, to: null, live: {}, hours: {}, down: {}, notes: {}, usual: null, manual: {}, dep: 0, asOf: null, routes: [], sel: 0, pick: null, feed: null };
+const S = { from: null, to: null, live: {}, hours: {}, down: {}, notes: {}, usual: null, manual: {}, dep: 0, asOf: null, routes: [], sel: 0, leg: null, pick: null, feed: null };
 // 手动标记只在当天有效
 const MK = R.id === 'plagne' ? 'manual' : 'manual-' + R.id, areaName = (a) => g.areas?.[a] ?? '';
 const today = new Date().toLocaleDateString('sv'), saved = store(MK); if (saved?.day === today) S.manual = saved.v;
@@ -126,7 +126,7 @@ map.on('click', onPick); Object.values(lines).forEach((l) => l.on('click', (e) =
 // ---------- 路线 ----------
 const min = (s) => (s < 60 ? '<1 分钟' : s < 3570 ? `${Math.round(s / 60)} 分钟` : `${Math.floor(Math.round(s / 60) / 60)} 小时 ${Math.round(s / 60) % 60} 分`), pct = (x) => `${Math.round(x * 100)}%`;
 const say = (t, warn) => { $('msg').textContent = t; $('msg').classList.toggle('warn', !!warn); };
-function clearRoutes() { S.routes = []; $('routes').innerHTML = ''; routeLayer.clearLayers(); paint(); }
+function clearRoutes() { S.routes = []; S.leg = null; document.body.classList.remove('leg-on'); $('routes').innerHTML = ''; routeLayer.clearLayers(); paint(); }
 function route(keepMsg) {
   clearRoutes(); if (!S.from || !S.to) { if (!keepMsg) say(S.from ? '再选择目的地。' : '选择起点和目的地后会自动规划路线。'); return; }
   const st = {}, ahead = $('ahead').checked, now = secNow(); if (!ahead) for (const w of g.ways) { const v = statusOf(w.id); if (v && !(v === 'closed' && !S.manual[w.id] && offHours(w, now))) st[w.id] = v; }
@@ -202,17 +202,34 @@ function renderRoutes(fit) {
     return `<article class="route${sel ? ' sel' : ''}"><button class="rh" data-i="${i}" aria-expanded="${sel}"><span class="rt"><b>${min(r.seconds)}</b><span class="lab">${r.labels.join('、')}</span><span class="eta">${clock(r.seconds)} 到达</span></span>
     <div class="facts">滑行 ${km(r.pisteLen)}，下降 ${Math.round(r.down)} 米，缆车 ${r.lifts} 趟${r.walkLen > 30 ? `，步行 ${km(r.walkLen)}` : ''}，最陡 ${pct(r.max)}<br>${mix.map(([d, m]) => `${DIFF_LABEL[d]} ${km(m)}`).join('，')}</div>
     ${safety(r)}<div class="bar">${r.legs.map((l) => `<i class="${l.kind === 'piste' ? l.diff : ''}" style="flex:${l.seconds}${l.kind === 'piste' ? '' : `;background:${l.kind === 'lift' ? '#6b7d8e' : '#cbd6df'}`}"></i>`).join('')}</div></button>
-    ${sel ? profile(r) + `<ol class="legs">${r.legs.map((l, j) => `<li data-leg="${j}"><span class="dot ${l.kind === 'piste' ? l.diff : l.kind}"></span><div><div class="n">${esc(title(l))}</div><div class="d">${l.kind === 'piste' ? `${DIFF_LABEL[l.diff]}，${km(l.len)}，平均坡度 ${pct(l.avg)}，最陡 ${pct(l.max)}，下降 ${Math.round(l.drop)} 米` : l.kind === 'lift' ? `${TYPE[l.type] ?? '拖牵'}，${km(l.len)}，${l.drop <= 0 ? '上升' : '下降'} ${Math.abs(Math.round(l.drop))} 米，含排队 ${min(l.queue)}${l.board ? `<br>预计 ${hm(l.board)} 上车，末班 ${hmd(l.close)}` : ''}` : km(l.len)}</div>${warnLeg(l)}</div><time>${min(l.seconds)}</time></li>`).join('')}</ol>` : ''}</article>`;
+    ${sel ? profile(r) + `<ol class="legs">${r.legs.map((l, j) => `<li data-leg="${j}" tabindex="0"><span class="dot ${l.kind === 'piste' ? l.diff : l.kind}"></span><div><div class="n">${esc(title(l))}</div><div class="d">${l.kind === 'piste' ? `${DIFF_LABEL[l.diff]}，${km(l.len)}，平均坡度 ${pct(l.avg)}，最陡 ${pct(l.max)}，下降 ${Math.round(l.drop)} 米` : l.kind === 'lift' ? `${TYPE[l.type] ?? '拖牵'}，${km(l.len)}，${l.drop <= 0 ? '上升' : '下降'} ${Math.abs(Math.round(l.drop))} 米，含排队 ${min(l.queue)}${l.board ? `<br>预计 ${hm(l.board)} 上车，末班 ${hmd(l.close)}` : ''}` : km(l.len)}</div>${warnLeg(l)}</div><time>${min(l.seconds)}</time></li>`).join('')}</ol>` : ''}</article>`;
   }).join('');
-  routeLayer.clearLayers(); const r = S.routes[S.sel], ll = (l) => l.pts.map((p) => [p[0], p[1]]);
-  for (const l of r.legs) L.polyline(ll(l), { color: '#ffc400', weight: 12, opacity: 0.95, interactive: false }).addTo(routeLayer);
-  for (const l of r.legs) L.polyline(ll(l), { color: l.kind === 'piste' ? COL[l.diff] : '#2c3c4c', weight: 5, dashArray: l.kind === 'piste' ? null : l.kind === 'lift' ? '10 6' : '1 8', interactive: false }).addTo(routeLayer);
-  paint(); if (fit) map.fitBounds(L.latLngBounds(r.legs.flatMap(ll)).pad(0.12), { animate: false });
+  S.leg = null; drawRoute(); paint(); if (fit) fitRoute(false);
+}
+const ll = (l) => l.pts.map((p) => [p[0], p[1]]);
+const fitRoute = (animate) => map.fitBounds(L.latLngBounds(S.routes[S.sel].legs.flatMap(ll)).pad(0.12), { animate });
+// 画出选中方案；选中某一段时该段加粗描边并标名，其余变淡
+function drawRoute() {
+  routeLayer.clearLayers(); const { legs } = S.routes[S.sel], on = S.leg === null ? null : legs[S.leg], line = (l, o) => L.polyline(ll(l), { interactive: false, ...o }).addTo(routeLayer);
+  const core = (l, o) => line(l, { color: l.kind === 'piste' ? COL[l.diff] : '#2c3c4c', weight: 5, dashArray: l.kind === 'piste' ? null : l.kind === 'lift' ? '10 6' : '1 8', ...o });
+  for (const l of legs) line(l, { color: '#ffc400', weight: on ? 8 : 12, opacity: on ? 0.4 : 0.95 });
+  for (const l of legs) if (l !== on) core(l, on ? { weight: 4, opacity: 0.4 } : {});
+  if (on) {
+    line(on, { color: '#13304a', weight: 20 }); line(on, { color: '#ffc400', weight: 15 }); core(on, { weight: 7 });
+    const p = ll(on), dot = (at, fill) => L.circleMarker(at, { radius: 7, color: '#13304a', weight: 3, fillColor: fill, fillOpacity: 1, interactive: false }).addTo(routeLayer);
+    dot(p[0], '#fff'); dot(p.at(-1), '#13304a').bindTooltip(esc(title(on)), { permanent: true, direction: 'auto', offset: [12, 0], className: 'leg-tip' });
+  }
+  document.body.classList.toggle('leg-on', !!on);
+  document.querySelectorAll('[data-leg]').forEach((e) => (+e.dataset.leg === S.leg ? e.setAttribute('aria-current', 'true') : e.removeAttribute('aria-current')));
+}
+function pickLeg(j, el) {
+  S.leg = S.leg === j ? null : j; drawRoute(); if (S.leg === null) return fitRoute(true);
+  map.fitBounds(L.latLngBounds(ll(S.routes[S.sel].legs[j])).pad(0.3), { maxZoom: 16 }); el.scrollIntoView({ block: 'nearest' });
 }
 $('routes').onclick = (e) => {
   const h = e.target.closest('.rh'), l = e.target.closest('[data-leg]');
   if (h) { S.sel = +h.dataset.i; renderRoutes(true); document.querySelector(`.rh[data-i="${S.sel}"]`)?.focus({ preventScroll: true }); }
-  else if (l) map.fitBounds(L.latLngBounds(S.routes[S.sel].legs[+l.dataset.leg].pts.map((p) => [p[0], p[1]])).pad(0.3), { maxZoom: 16 });
+  else if (l) pickLeg(+l.dataset.leg, l);
 };
 const prefs = store('prefs'); for (const k of ['level', 'maxDiff', 'wait']) { if (prefs?.[k]) $(k).value = prefs[k]; $(k).onchange = () => { store('prefs', { level: $('level').value, maxDiff: $('maxDiff').value, wait: $('wait').value }); route(); }; }
 $('ahead').onchange = () => route(); $('dep').onchange = () => route(); $('now').onclick = () => { $('dep').value = ''; route(); };
@@ -272,6 +289,7 @@ function renderList() {
     return `<li><span class="dot ${w.kind === 'piste' ? w.diff : 'lift'}"></span><button class="t" data-id="${esc(id)}">${esc(title(w))}<small>${g.areas ? esc(areaName(w.area)) + '，' : ''}${w.kind === 'lift' ? TYPE[w.type] ?? '拖牵' : DIFF_LABEL[w.diff]}，${km(len)}${w.kind === 'lift' ? hrs(h) : ''}</small></button><select data-ids="${ids.join()}" class="${statusOf(id) ?? ''}" aria-label="${esc(w.name)} 状态"><option value="">官方：${live}</option><option value="open"${v === 'open' ? ' selected' : ''}>手动：开放</option><option value="closed"${v === 'closed' ? ' selected' : ''}>手动：关闭</option></select></li>`; }).join('');
 }
 $('list').onchange = (e) => { for (const i of e.target.dataset.ids.split(',')) { const id = g.ways[i].id; if (e.target.value) S.manual[id] = e.target.value; else delete S.manual[id]; } store(MK, { day: today, v: S.manual }); paint(); renderList(); route(); };
+$('routes').addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-leg]')) { e.preventDefault(); pickLeg(+e.target.dataset.leg, e.target); } });
 $('list').onclick = (e) => { const b = e.target.closest('.t'); if (b) { const l = lines[b.dataset.id]; map.fitBounds(l.getBounds().pad(0.4), { maxZoom: 15 }); l.openPopup(); } };
 if (g.areas) $('area').insertAdjacentHTML('beforeend', Object.entries(g.areas).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join(''));
 for (const k of ['q', 'kind', 'st', 'area']) if ($(k)) $(k).oninput = renderList;
