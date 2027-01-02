@@ -96,6 +96,7 @@ function access(g, p, isStart) {
   if (link >= 0 && (p.place || near.dist > 60 || g.size[g.comp[near.node]] < 150)) {
     const best = new Map(), lift = new Uint8Array(g.nodes.length);
     if (isStart) g.out.forEach((es, i) => { if (es.some((e) => g.ways[e.w].kind === 'lift' && e.drop < 0)) lift[i] = 1; });
+    else if (p.place) for (const es of g.out) for (const e of es) if (g.ways[e.w].kind === 'lift') lift[e.b] = 1; // 下缆车后步行到镇里
     g.nodes.forEach((n, i) => {
       if (Math.abs(n[0] - at[0]) > 0.013 || Math.abs(n[2] - z) > 80) return;
       const d = dist(n, at); if (d > 1300) return;
@@ -125,18 +126,18 @@ export function boarding(ranges, arrive, wait, margin = 0) {
   }
   return null;
 }
-// 按给定出发时刻走一遍，返回第一趟赶不上的缆车
+// 按给定出发时刻走一遍，返回第一趟赶不上的缆车或第一条已关闭的雪道
 function firstMissed(legs, depart) {
   let t = depart;
   for (const l of legs) {
-    if (l.kind === 'lift') { const b = boarding(l.ranges, t, l.queue); if (!b) return { leg: l, at: t + l.queue }; t = b.at + l.ride; } else t += l.ride;
+    const b = boarding(l.ranges, t, l.queue); if (!b) return { leg: l, at: t + l.queue }; t = b.at + l.ride;
   }
   return null;
 }
 // 全程都能赶上末班的最晚出发时刻（精确到分钟）；没有任何运行时间信息时返回 undefined，全天都赶不上时返回 null
 export function latestDeparture(legs) {
   if (!legs.some((l) => l.ranges?.length)) return undefined;
-  let lo = -1, hi = 1440; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (firstMissed(legs, m * 60)) hi = m; else lo = m; }
+  let lo = -1, hi = 1 + Math.ceil(Math.max(...legs.flatMap((l) => (l.ranges ?? []).map((x) => x[1]))) / 60); while (hi - lo > 1) { const m = (lo + hi) >> 1; if (firstMissed(legs, m * 60)) hi = m; else lo = m; }
   return lo < 0 ? null : lo * 60;
 }
 
@@ -180,9 +181,13 @@ function dijkstra(g, from, goals, opt, blocked, weight, penal) {
       const way = g.ways[e.w];
       let s = edgeSeconds(way, e.len, e.drop, opt, e.grade);
       if (way.kind === 'lift') {
-        const q = waitSeconds(way, opt), b = opt.hours ? boarding(opt.hours(way), opt.depart + T[u], q, opt.margin) : { hold: 0 };
+        const q = waitSeconds(way, opt), b = opt.hours ? boarding(opt.hours(way, e.drop), opt.depart + T[u], q, opt.margin) : { hold: 0 };
         if (!b) continue; // 轮到上车时已过末班
         s += q + b.hold;
+      } else if (opt.hours && way.kind === 'piste' && !(prev[u] && sameRun(g.ways[prev[u].w], way))) { // 雪道按进入时刻判断，已在道上的可以滑完
+        const b = boarding(opt.hours(way, e.drop), opt.depart + T[u], 0, opt.margin);
+        if (!b) continue;
+        s += b.hold;
       }
       let c = weight(way, s); if (penal?.has(e.w)) c *= 2.2;
       if (D[u] + c < D[e.b]) { D[e.b] = D[u] + c; T[e.b] = T[u] + s; prev[e.b] = e; push(D[e.b], e.b); }
@@ -228,7 +233,7 @@ function build(g, path, opt) {
     const queue = way.kind === 'lift' ? waitSeconds(way, opt) : 0;
     return {
       kind: way.kind, wayIds: [...new Set(edges.map((e) => e.w).filter((x) => sameRun(g.ways[x], way) || x === w))], name: way.name, ref: way.ref, diff: way.diff, type: way.type,
-      len, drop, avg: len ? drop / len : 0, max: way.kind === 'piste' ? steepest(pts) : 0, queue, ride, ranges: way.kind === 'lift' && opt.hours ? opt.hours(way) : null, pts,
+      len, drop, avg: len ? drop / len : 0, max: way.kind === 'piste' ? steepest(pts) : 0, queue, ride, ranges: way.kind !== 'link' && opt.hours ? opt.hours(way, edges[0].drop) : null, pts,
     };
   }).filter((l) => l.len > 5);
   const sum = (k, f) => legs.filter((l) => l.kind === k).reduce((s, l) => s + f(l), 0);
@@ -249,7 +254,7 @@ function build(g, path, opt) {
   };
 }
 
-/** opt: {level, wait(分钟), maxDiff(0-3), depart?(当天秒数), hours?(way) => [[开门秒, 末班秒]…]}; status: wayId -> 'open'|'closed'|undefined */
+/** opt: {level, wait(分钟), maxDiff(0-3), depart?(当天秒数), hours?(way, 本段落差) => [[开门秒, 末班秒]…]}; status: wayId -> 'open'|'closed'|undefined */
 export function plan(g, from, to, opt, status = {}) {
   const goals = new Set([].concat(to));
   if (goals.has(from)) return { routes: [], reason: 'same' };

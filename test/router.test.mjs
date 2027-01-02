@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepare, plan, connect, nearest, steepest } from '../public/router.js';
+import { parse } from '../lib/status.mjs';
 import { matchStatus, norm } from '../public/match.js';
 
 // 人造小雪场：0 山脚 →(缆车A)→ 1 山顶 →(红 R / 蓝 B)→ 2 对面村；另有绕行缆车 C 0→3 →蓝 D→ 2
@@ -81,4 +82,20 @@ test('起点在孤立练习坡旁：步行到附近缆车站', () => {
   const [cg, a, b] = connect(h, { node: 2, at: [45.503, 6.6] }, { node: 1 });
   const r = plan(cg, a, b, opt).routes[0];
   assert.deepEqual(r.legs.map((l) => l.kind), ['link', 'lift']); assert.ok(Math.abs(r.walkLen - 334) < 3);
+});
+test('运行时间：跨零点、午间停运、双向末班、共同时段', () => {
+  const L = (id, name, openings, fr = '') => [{ id, name, liftType: 'GONDOLA' }, { id, openingStatus: 'OPEN', openings, message: { fr_FR: fr, en_US: '' } }];
+  const T = (id, name, openings, en = '') => [{ id, name, trailType: 'DOWNHILL_SKIING', trailLevel: 'RED' }, { id, openingStatus: 'OPEN', openings, message: { fr_FR: '', en_US: en } }];
+  const ls = [L('1', 'TÉLÉMETRO', ['00:00 - 01:00', '08:00 - 23:59']), L('2', 'DROMADAIRE', ['09:00 - 16:30'], 'FERMÉ ENTRE 11H55 ET 14H00'), L('3', 'GLACIERS 1 - Retour Roche de Mio', ['09:45 - 15:30']), L('4', 'GLACIERS 1 - Vers Live3000', ['09:35 - 15:15'])];
+  const ts = [T('5', 'MIRA', ['09:05 - 16:30']), T('6', 'MIRA BAS', ['09:00 - 16:15']), T('7', 'BIQUET', ['09:10 - 16:25'], 'CLOSE BETWEEN 12.30 PM AND 1.00 PM')];
+  const items = parse({ poi: [{ name: 'P', lifts: ls.map((x) => x[0]), trails: ts.map((x) => x[0]) }] }, { poi: [{ lifts: ls.map((x) => x[1]), trails: ts.map((x) => x[1]) }] });
+  const m = matchStatus([['a', 'lift', 'Télémétro'], ['b', 'lift', 'Dromadaire'], ['c', 'lift', 'Glaciers 1'], ['d', 'piste', 'Mira'], ['e', 'piste', 'Biquet']].map(([id, kind, name]) => ({ id, kind, name, type: 'gondola', diff: 'intermediate' })), items);
+  assert.deepEqual(m.hours, { a: [['08:00', '25:00']], b: [['09:00', '11:55'], ['14:00', '16:30']], c: [['09:45', '15:30']], d: [['09:05', '16:15']], e: [['09:10', '12:30'], ['13:00', '16:25']] });
+  assert.deepEqual(m.down, { c: [['09:35', '15:15']] });
+});
+test('雪道按进入时刻判断是否已关闭', () => {
+  const x = plan(g, 0, 2, at({ R: [[9 * H, 15 * H + 300]] })).routes; // 坐完缆车到雪道时已过 15:05
+  assert.ok(x.length); for (const r of x) assert.ok(!names(r).includes('R'));
+  const y = plan(g, 0, 2, at({ R: [[9 * H, 15 * H + 300]], B: [[9 * H, 15 * H + 300]], D: [[9 * H, 15 * H + 300]] }));
+  assert.equal(y.reason, 'late'); assert.equal(y.missed.leg.kind, 'piste');
 });

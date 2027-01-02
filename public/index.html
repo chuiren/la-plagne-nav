@@ -22,7 +22,7 @@
         <label>最难可滑<select id="maxDiff"><option value="0">绿道</option><option value="1">蓝道</option><option value="2" selected>红道</option><option value="3">黑道</option></select></label>
         <label>缆车排队<select id="wait"><option value="2">约 2 分钟</option><option value="5" selected>约 5 分钟</option><option value="10">约 10 分钟</option><option value="20">约 20 分钟</option></select></label>
       </div>
-      <div class="dep"><label for="dep">出发时间</label><input type="time" id="dep" aria-describedby="dep-h"><button type="button" id="now">现在</button><small id="dep-h">留空表示现在。会预判途中每趟缆车到站时是否还在运行。</small></div>
+      <div class="dep"><label for="dep">出发时间</label><input type="time" id="dep" aria-describedby="dep-h"><button type="button" id="now">现在</button><small id="dep-h">留空表示现在。会预判到达每趟缆车和每条雪道时是否还开放。</small></div>
       <label class="chk"><input type="checkbox" id="ahead">提前规划：不考虑当前关闭状态</label>
     </form>
     <p id="msg" role="status"></p>
